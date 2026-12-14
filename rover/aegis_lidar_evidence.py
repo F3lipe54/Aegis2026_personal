@@ -396,9 +396,16 @@ def render_dark_rover_map(raw, regions, destination):
 
 def prepare_lidar_evidence(
     cloud_filename,
-    output_folder
+    output_folder,
+    render_images=True
 ):
-    """Process one particular saved scan."""
+    """Process one particular saved scan.
+
+    render_images=False (AEGIS_LEAN_RENDER_V1): build only the measured
+    regions JSON; skip the four 3D views and the dark map. Lean Luna
+    reads numbers, not these images, and rendering them cost ~1.3 s of
+    CPU after every scan.
+    """
 
     start = time.monotonic()
 
@@ -433,16 +440,16 @@ def prepare_lidar_evidence(
             "Too few valid LiDAR points"
         )
 
-    viewer = get_renderer()
-
-    viewer.OUTPUT = output
-    viewer.HORIZONTAL_FOV_DEG = 100.0
-
     views = {}
+
+    viewer = get_renderer() if render_images else None
+    if viewer is not None:
+        viewer.OUTPUT = output
+        viewer.HORIZONTAL_FOV_DEG = 100.0
 
     # Same camera geometry as our successful
     # four-direction test.
-    for name, dx, dy, suffix in VIEW_DIRECTIONS:
+    for name, dx, dy, suffix in (VIEW_DIRECTIONS if render_images else ()):
         filename = (
             f"{cloud.stem}_view_{suffix}.png"
         )
@@ -544,17 +551,18 @@ def prepare_lidar_evidence(
         encoding="utf-8"
     )
 
-    dark_map_file = output / (
-        "view_05_topdown.png"
-    )
+    if render_images:
+        dark_map_file = output / (
+            "view_05_topdown.png"
+        )
 
-    render_dark_rover_map(
-        raw,
-        regions,
-        dark_map_file
-    )
+        render_dark_rover_map(
+            raw,
+            regions,
+            dark_map_file
+        )
 
-    views["map_topdown"] = str(dark_map_file)
+        views["map_topdown"] = str(dark_map_file)
 
     return {
         "source_cloud": str(cloud),

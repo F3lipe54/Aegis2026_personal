@@ -13,6 +13,7 @@ import math
 
 from utils import serial_utils      # UGV_BAUDRATE
 from utils import file_utils        # make_telemetry_JSON(), update_telemetry_JSON(), TRIPS_FOLDER
+from utils import rover_motion as _motion  # AEGIS_MOTION_CALIBRATION_V1: cruise speed, m/s
 from utils.led_utils import *       # map_ultrasonic_to_pixel()
 from utils import pin_utils as pins
 from rover import controller
@@ -21,10 +22,10 @@ from lidar import scan
 
 INPUT_BUFFER_SECONDS = 0.1
 
-LLM_DRIVE_ENABLED = True     # If True, disables manual control for LLM autopilot
+LLM_DRIVE_ENABLED = True      # If True, disables manual control for LLM autopilot
 
-LEFT_TURN_SPEED = 0.96
-RIGHT_TURN_SPEED = 0.90
+LEFT_TURN_SPEED = 0.90   # AEGIS_FASTER_TURNS_V1: was 0.72 (measured only 4-6 deg/s)
+RIGHT_TURN_SPEED = 0.88  # AEGIS_FASTER_TURNS_V1: was 0.70
 
 LEFT_SECONDS_PER_15_DEG = 0.50
 RIGHT_SECONDS_PER_15_DEG = 3.5 / 6.0   # ~= 0.5833
@@ -34,6 +35,7 @@ autopilot_shutdown = False
 
 tripping: bool = False
 scanner = scan.Scanner()
+manual_photo_camera = None
 #ugv_cam = camera.Camera()
 
 def get_cpu_util() -> float:
@@ -86,6 +88,41 @@ def open_serial_connection() -> Serial:
     return s
 
     
+# AEGIS_TELEMETRY_IN_MEMORY_V1: the safety loops read the newest frame from
+# memory. Before, every frame re-read and re-wrote the whole trip JSON (583 KB
+# after 4 min) and every safety check re-read it, so frames fell > 1 s behind
+# and 4 of 5 MOVEs in the Dec 14 13:48 run stopped on "stale telemetry".
+# The trip JSON still gets every frame, written in batches once a second.
+import threading as _threading
+_TEL_LOCK = _threading.Lock()
+_LATEST_TEL = None
+_TEL_PENDING = []
+TELEMETRY_FILE_FLUSH_S = 1.0
+
+
+def latest_telemetry_in_memory():
+    """Newest decoded Mega frame (with _rx_monotonic_s), or None."""
+    with _TEL_LOCK:
+        return _LATEST_TEL
+
+
+def _telemetry_file_writer(trip_json, keep_running):
+    """Append buffered frames to the trip JSON about once a second."""
+    global _TEL_PENDING
+    while True:
+        alive = keep_running()
+        time.sleep(TELEMETRY_FILE_FLUSH_S)
+        with _TEL_LOCK:
+            frames, _TEL_PENDING = _TEL_PENDING, []
+        if frames:
+            try:
+                file_utils.append_telemetry_batch(trip_json, frames)
+            except Exception as exc:
+                print(f"[ERR] UART.py: telemetry file write failed: {exc!r}")
+        if not alive:
+            return
+
+
 def listen_to_UGV(serial_conn: Serial, trip_json : str, dump_folder: str, controller_thread : Thread, ugv_cam) -> None:
     """
     Captures telemetry data from the Arduino and writes it to the trip's 
@@ -99,6 +136,11 @@ def listen_to_UGV(serial_conn: Serial, trip_json : str, dump_folder: str, contro
         dump_folder (str): The path to the telemetry JSON file's folder.
     """
 
+    global _LATEST_TEL
+    Thread(target=_telemetry_file_writer,
+           args=[trip_json, controller_thread.is_alive],
+           daemon=True).start()
+
     while controller_thread.is_alive():
 
         set_pixel(ARD_ADDR, PX_WHITE) # MIGHT BE TOO QUICK TO OBSERVE
@@ -107,9 +149,12 @@ def listen_to_UGV(serial_conn: Serial, trip_json : str, dump_folder: str, contro
             
         try:
             tel_dict = process_telemetry(ugv_data, ugv_cam)
+            tel_dict["_rx_monotonic_s"] = time.monotonic()
 
-            filename: str = file_utils.update_telemetry_JSON(
-                filepath=dump_folder, filename=trip_json, telemetry=tel_dict)
+            # AEGIS_TELEMETRY_IN_MEMORY_V1
+            with _TEL_LOCK:
+                _LATEST_TEL = tel_dict
+                _TEL_PENDING.append(tel_dict)
 
         except RuntimeError:
             print("[ERR] UART.py: INVALID ARDUINO TELEMETRY (BADLEN)\n")
@@ -339,6 +384,7 @@ def control_UGV(serial_conn : Serial, dump_folder: str, tripping: bool) -> None:
     listener_thread = Thread(target=controller.listen, daemon=True)
     listener_thread.start()
     time_since_last_command = time.time()
+    photo_button_held = False
 
     while tripping:
 
@@ -366,62 +412,67 @@ def control_UGV(serial_conn : Serial, dump_folder: str, tripping: bool) -> None:
             time.sleep(0.05)
             continue    
         
+        # AEGIS_MANUAL_PHOTO_START_X_V1
+        # START + X captures one photograph per button press.
+        photo_pressed = (
+            bool(controller.input_states.get("BTN_START", False))
+            and bool(controller.input_states.get("BTN_X", False))
+        )
+
+        if photo_pressed and not photo_button_held:
+
+            # Stop movement before capturing the photograph.
+            serial_conn.write(
+                generate_command(op="MOVE", spd=0.0)
+            )
+
+            if (
+                manual_photo_camera is None
+                or not manual_photo_camera.connected
+            ):
+                print("[CAMERA] Camera unavailable.")
+
+            else:
+                print("[CAMERA] START + X: Capturing picture...")
+
+                photo_file = manual_photo_camera.capture_image(
+                    filepath=dump_folder
+                )
+
+                if photo_file:
+                    print("[CAMERA] Picture saved:", photo_file)
+                else:
+                    print("[CAMERA] Picture capture failed.")
+
+        photo_button_held = photo_pressed
+
         if (current_time - time_since_last_command) > INPUT_BUFFER_SECONDS:
 
-            # Hold zero speed
-            if (not controller.input_states['BTN_RZ']
-            and not controller.input_states['BTN_Z']):
-                #print("[RUN] UART.py: Holding zero speed.")
-                serial_conn.write(
-                    generate_command(
-                        op = "MOVE",
-                        spd = 0.0
-                    )   # type: ignore
-                )
-            
-            # RIGHT TRIGGER: move forward
-            if (controller.input_states['BTN_RZ'] 
-            and not controller.input_states['BTN_Z']
-            and not controller.input_states['BTN_TL']
-            and not controller.input_states['BTN_TR']):
-                serial_conn.write(
-                    generate_command(
-                        op = "MOVE", 
-                        spd = controller.input_states['BTN_RZ']
-                    )   # type: ignore
-                )
-            # LEFT TRIGGER: move backward
-            if (controller.input_states['BTN_Z'] 
-            and not controller.input_states['BTN_RZ'] 
-            and not controller.input_states['BTN_TL']
-            and not controller.input_states['BTN_TR']):
-                serial_conn.write(
-                    generate_command(
-                        op = "MOVE", 
-                        spd = controller.input_states['BTN_Z'] * -1
-                    )   # type: ignore
-                )
-            # LEFT BUMPER + RIGHT TRIGGER: spin turn left
-            if (controller.input_states['BTN_TL']
-            and controller.input_states['BTN_RZ']
-            and not controller.input_states['BTN_START']):
-                serial_conn.write(
-                    generate_command(
-                        op = "TURN", turn_dir = "LEFT",
-                        spd = controller.input_states['BTN_RZ']
-                    )   # type: ignore
-                )
-            # RIGHT BUMPER + RIGHT TRIGGER: spin turn right
-            if (controller.input_states['BTN_TR']
-            and controller.input_states['BTN_RZ']
-            and not controller.input_states['BTN_START']):
-                serial_conn.write(
-                    generate_command(
-                        op = "TURN", turn_dir = "RIGHT",
-                        spd = controller.input_states['BTN_RZ']
-                    )   # type: ignore
-                )
-                
+            # Exactly one drive command per tick. Any combination that is not
+            # a clean single input (both triggers, bumper without trigger,
+            # controller disconnected) resolves to STOP instead of sending
+            # nothing or sending two conflicting bytes in the same tick.
+            rz = controller.input_states['BTN_RZ']
+            lz = controller.input_states['BTN_Z']
+            tl = controller.input_states['BTN_TL']
+            tr = controller.input_states['BTN_TR']
+            start = controller.input_states['BTN_START']
+
+            drive_cmd = generate_command(op="MOVE", spd=0.0)
+            if rz and not lz and not start and (tl and not tr):
+                # LEFT BUMPER + RIGHT TRIGGER: spin turn left
+                drive_cmd = generate_command(op="TURN", turn_dir="LEFT", spd=rz)
+            elif rz and not lz and not start and (tr and not tl):
+                # RIGHT BUMPER + RIGHT TRIGGER: spin turn right
+                drive_cmd = generate_command(op="TURN", turn_dir="RIGHT", spd=rz)
+            elif rz and not lz and not tl and not tr:
+                # RIGHT TRIGGER: move forward
+                drive_cmd = generate_command(op="MOVE", spd=rz)
+            elif lz and not rz and not tl and not tr:
+                # LEFT TRIGGER: move backward
+                drive_cmd = generate_command(op="MOVE", spd=-lz)
+            serial_conn.write(drive_cmd)   # type: ignore
+
             # if ugv_cam is not None:
             #     # START + A: start recording
             #     if (controller.input_states['BTN_START'] 
@@ -449,6 +500,9 @@ def control_UGV(serial_conn : Serial, dump_folder: str, tripping: bool) -> None:
             # START + Y: take LiDAR scan
             if (controller.input_states['BTN_START']
             and controller.input_states['BTN_Y']):
+                # The scan blocks this loop for a long time. Stop first; the
+                # Mega watchdog also stops after 150 ms without commands.
+                serial_conn.write(generate_command(op="MOVE", spd=0.0))  # type: ignore
                 _aegis_scan_file = scanner.scan(filepath=dump_folder)
 
                 if _aegis_scan_file:
@@ -458,7 +512,10 @@ def control_UGV(serial_conn : Serial, dump_folder: str, tripping: bool) -> None:
                         )
 
                         _aegis_package = build_scan_package(
-                            _aegis_scan_file
+                            _aegis_scan_file,
+                            perception_files=getattr(
+                                scanner, "last_visualizations", None
+                            )
                         )
 
                         print(
@@ -517,28 +574,41 @@ def generate_command(op : str, **kwargs) -> bytes | None:
         OverflowError: If the command overflows the one byte container.
     """
 
-    # MSB is op, second MSB is dir, the rest encode speed
-    command: int = 256  # Will raise OverflowError if not overwritten
-    
+    # MSB is op, second MSB is dir, the rest encode speed.
+    # Inputs are validated first: a NaN, a missing speed or |spd| > 1 used to
+    # spill into the direction/opcode bits or raise OverflowError, which
+    # returned None and made serial_conn.write(None) crash the caller.
+    spd = kwargs.get("spd", 0.0)
+    try:
+        spd = float(spd)
+    except (TypeError, ValueError):
+        spd = 0.0
+    if not math.isfinite(spd):
+        spd = 0.0
+    spd = max(-1.0, min(1.0, spd))
+    speed_bits = int(abs(spd) * 63)             # [0, 63], same truncation as before
+
     if op == "MOVE":
         command = 0 << 7                        # 0000_0000
-        for key, val in kwargs.items():
-            if key == "spd":
-                command += (val < 0) << 6	    # Sets dir to bit seven
-                command += int(abs(val) * 63)   # Speed [0,63]
-
-    if op == "TURN":
+        command |= (spd < 0 and speed_bits > 0) << 6   # dir bit only if moving
+        command |= speed_bits
+    elif op == "TURN":
+        turn_dir = kwargs.get("turn_dir")
+        if turn_dir not in ("LEFT", "RIGHT"):
+            print(f"[ERR] UART.py: Invalid turn_dir {turn_dir!r}, sending STOP.")
+            return (0).to_bytes(1, "big")
         command = 1 << 7	                    # 1000_0000
-        for key, val in kwargs.items():
-            if key == "spd":
-                command += int(abs(val) * 63)   # Speed [0,63]
-            if key == "turn_dir":
-                command += (val == "RIGHT") << 6
-    
+        command |= (turn_dir == "RIGHT") << 6
+        command |= speed_bits
+    else:
+        print(f"[ERR] UART.py: Unknown op {op!r}, sending STOP.")
+        return (0).to_bytes(1, "big")
+
     try:
-        return command.to_bytes(1)
+        return command.to_bytes(1, "big")
     except OverflowError:
-        print("[ERR] UART.py: Invalid command generated!")
+        print("[ERR] UART.py: Invalid command generated, sending STOP.")
+        return (0).to_bytes(1, "big")
 
 
 #this is for constant movement if it doesnt work remove it and change other stuff
@@ -607,7 +677,7 @@ def execute_imu_turn(
 
     # Stop slightly early because telemetry + motor stopping have latency.
     # We will tune this after physical testing.
-    STOP_EARLY_DEG = 1.0
+    STOP_EARLY_DEG = min(10.0, max(2.0, target_deg * 0.20))
 
     # There is intentionally NO movement-duration timeout here.
     # Normal IMU-controlled turns continue until the requested
@@ -616,6 +686,9 @@ def execute_imu_turn(
     # This protects against the IMU itself disappearing, not
     # against a slow turn.
     YAW_LOSS_TIMEOUT_S = 2.0
+
+    # Body-to-obstacle distance that stops a spin turn.
+    TURN_STOP_CM = 20.0
 
     # ----------------------------------------------------------
     # GET START YAW
@@ -640,29 +713,14 @@ def execute_imu_turn(
     # ----------------------------------------------------------
 
     if start_yaw is None:
-
-        print(
-            "[WARN] No valid BNO085 yaw before TURN. "
-            "Using timed fallback."
-        )
-
-        fallback_start = time.time()
-
-        execute_supervised_movement(
-            serial_conn=serial_conn,
-            command=command,
-            args=args,
-            get_current_telemetry=get_current_telemetry,
-            duration_s=fallback_duration_s
-        )
-
+        print("[SAFE] IMU unavailable; turn canceled.")
         return {
-            "status": "completed",
+            "status": "failed",
+            "reason": "No valid IMU yaw before turn",
             "imu_controlled": False,
-            "fallback_used": True,
-            "movement_duration_s":
-                time.time() - fallback_start,
-            "requested_turn_degrees": target_deg
+            "fallback_used": False,
+            "requested_turn_degrees": target_deg,
+            "actual_turn_degrees": None
         }
 
     print(
@@ -680,10 +738,14 @@ def execute_imu_turn(
 
     last_valid_yaw_time = start_time
     last_yaw = start_yaw
+    last_progress_yaw = start_yaw
+    last_progress_time = start_time
 
     progress_deg = 0.0
     reason = None
     status = "failed"
+    blocked_side = None      # AEGIS_TURN_AWAY_V1
+    away_start_cm = {}
 
     stop_threshold = max(
         0.0,
@@ -697,7 +759,10 @@ def execute_imu_turn(
             now = time.time()
             elapsed = now - start_time
 
-            if elapsed > max(8.0, fallback_duration_s * 3.0 + 2.0):
+            # AEGIS_FASTER_TURNS_V1: sized from the MEASURED turn rate
+            # (Dec 14: 4-6 deg/s at 0.72), not the old 30 deg/s guess that
+            # cut LEFT 90 at 58 deg. Assume >= 3 deg/s, plus 4 s.
+            if elapsed > max(8.0, target_deg / 3.0 + 4.0):
                 reason = "Turn watchdog timeout"
                 print("[SAFE] Turn watchdog timeout; STOP.")
                 break
@@ -706,7 +771,7 @@ def execute_imu_turn(
             # EMERGENCY STOP
             # ------------------------------------------
 
-            if emergency_stop:
+            if emergency_stop or autopilot_shutdown:
 
                 reason = "Emergency stop active"
                 print("[SAFE] Emergency stop during IMU turn.")
@@ -723,6 +788,73 @@ def execute_imu_turn(
             # ------------------------------------------
 
             if yaw is not None:
+
+                stamp = (
+                    telemetry.get("_rx_monotonic_s")
+                    if isinstance(telemetry, dict)
+                    else None
+                )
+
+                age = (
+                    time.monotonic() - float(stamp)
+                    if isinstance(stamp, (int, float))
+                    else float("inf")
+                )
+
+                if not (0.0 <= age <= 1.6):   # AEGIS_TELEMETRY_1HZ_V1: was 1.2
+                    reason = "Stale or missing IMU telemetry"
+                    print("[SAFE] Stale IMU telemetry; STOP.")
+                    break
+
+                # AEGIS_TURN_CLEARANCE_V1
+                # A spin turn sweeps the rover's corners through space the
+                # front sensors don't see. Stop if any VALID ultrasonic is
+                # very close. Invalid readings don't block a turn (they are
+                # unknown, and blocking on them would make every turn fail),
+                # but they are reported.
+                us = telemetry.get("ultrasonics", {}) or {}
+                # AEGIS_TURN_AWAY_V1: the side sensor on the side the rover
+                # turns AWAY from (right_cm on a LEFT turn) only stops the
+                # turn if that object gets closer, or under 8 cm. Before,
+                # an object at 16-19 cm on the right blocked every turn,
+                # including the LEFT turn that escapes it (runs 13:41/13:48).
+                away_key = "right_cm" if turn_dir == "LEFT" else "left_cm"
+                close = []
+                for key in ("left_cm", "center_cm", "right_cm", "rear_cm"):
+                    try:
+                        d = float(us.get(key))
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(d) and 2.0 <= d < TURN_STOP_CM):
+                        continue
+                    if key == away_key and d >= 8.0:
+                        first = away_start_cm.setdefault(key, d)
+                        if d > first - 3.0:
+                            continue
+                    close.append((d, key))
+                if close:
+                    d, key = min(close)
+                    blocked_side = {
+                        "left_cm": "LEFT", "right_cm": "RIGHT",
+                        "center_cm": "FRONT", "rear_cm": "REAR",
+                    }[key]
+                    reason = (
+                        f"Ultrasonic {key} {d:.0f} cm < "
+                        f"{TURN_STOP_CM:.0f} cm during turn"
+                    )
+                    print(f"[SAFE] {reason}; STOP.")
+                    break
+
+                if abs(
+                    _signed_angle_diff_deg(yaw, last_progress_yaw)
+                ) >= 0.4:
+                    last_progress_yaw = yaw
+                    last_progress_time = now
+
+                elif now - last_progress_time > 1.3:
+                    reason = "IMU yaw stopped changing"
+                    print("[SAFE] IMU yaw stalled; STOP.")
+                    break
 
                 last_valid_yaw_time = now
 
@@ -880,7 +1012,9 @@ def execute_imu_turn(
         "actual_turn_degrees": actual_turn_deg,
         "start_yaw_deg": start_yaw,
         "end_yaw_deg": end_yaw,
-        "movement_duration_s": elapsed
+        "movement_duration_s": elapsed,
+        # AEGIS_TURN_AWAY_V1: which ultrasonic stopped the turn, if any.
+        "blocked_side": blocked_side,
     }
 
 
@@ -899,10 +1033,41 @@ def execute_supervised_movement(serial_conn, command, args, get_current_telemetr
     FRONT_STOP_CM = 35.0
     REAR_STOP_CM = 35.0
 
+    # AEGIS_MOVE_REASONS_V1
+    # Telemetry arrives at 10 Hz. At ~0.4 m/s a 3 s old packet means the
+    # rover may have driven ~1.2 m blind, far past the 35 cm stop distance.
+    MAX_TELEMETRY_AGE_S = 1.6   # AEGIS_TELEMETRY_1HZ_V1: the older Mega firmware sends every 1.034 s (measured Dec 14); 1.0 s stopped moves at random
+
+    # AEGIS_FORWARD_GATE_V2
+    # The Mega reports 0 cm when an HC-SR04 hears no echo, which is
+    # normal in open space (nothing within 4 m, or an angled surface).
+    # Before, one 0 on front-left or front-right blocked every forward
+    # MOVE, so the rover often could not move in exactly the open areas
+    # it should drive into. Now: a VALID close reading still stops the
+    # rover, but missing echoes only limit how long it may drive with
+    # no valid front reading at all.
+    NO_FRONT_ECHO_MAX_S = 2.0
+    # With the center sensor unreliable, a valid side reading under
+    # this distance stops the rover (was 100 cm).
+    SIDE_ONLY_STOP_CM = 35.0  # AEGIS_SIDE_ONLY_35_V1: was 60; angled side sensor at 52 cm blocked a 1.47 m LiDAR-clear MOVE
+    no_front_echo_since = None
+
+    stop_info = {}
+
+    def stop_because(reason, sensor=None, reading=None, threshold=None, age=None):
+        stop_info.update({
+            "reason": reason,
+            "sensor": sensor,
+            "reading_cm": reading,
+            "threshold_cm": threshold,
+            "telemetry_age_s": None if age is None else round(age, 2),
+        })
+        print(f"[SAFE] {reason}; STOP.")
+
     def valid_cm(value):
         try:
             d = float(value)
-            return math.isfinite(d) and d > 0
+            return math.isfinite(d) and 2.0 <= d <= 400.0
         except (TypeError, ValueError, OverflowError):
             return False
 
@@ -916,75 +1081,145 @@ def execute_supervised_movement(serial_conn, command, args, get_current_telemetr
     start_time = time.time()
     issued_movement = False
 
-    while (time.time() - start_time) < duration_s:
+    try:
+        while (time.time() - start_time) < duration_s:
 
-        # Controller emergency stop always wins
-        if emergency_stop:
-            print("[SAFE] Emergency stop during AI movement.")
-            break
-
-        telemetry = get_current_telemetry()
-
-        if not isinstance(telemetry, dict):
-            print("[SAFE] Telemetry lost during movement.")
-            break
-
-        ultrasonics = telemetry.get("ultrasonics", {})
-
-        left = ultrasonics.get("left_cm")
-        center = ultrasonics.get("center_cm")
-        right = ultrasonics.get("right_cm")
-        rear = ultrasonics.get("rear_cm")
-
-        # ------------------------------------------
-        # FORWARD SAFETY
-        # ------------------------------------------
-
-        if op == "MOVE" and spd > 0:
-
-            front_readings = [left, center, right]
-            if not all(valid_cm(v) for v in front_readings):
-                print("[SAFE] Invalid front ultrasonic data; STOP.")
+            # Controller emergency stop always wins
+            if emergency_stop or autopilot_shutdown:
+                stop_because("controller emergency stop or shutdown")
                 break
 
-            if min(front_readings) < FRONT_STOP_CM:
-                print(
-                    "[SAFE] Front ultrasonic obstacle detected. "
-                    "Stopping movement."
-                )
+            try:
+                telemetry = get_current_telemetry()
+            except Exception as exc:
+                stop_because(f"telemetry read failed: {exc!r}")
                 break
 
-        # ------------------------------------------
-        # REVERSE SAFETY
-        # ------------------------------------------
-
-        if op == "MOVE" and spd < 0:
-
-            if not valid_cm(rear):
-                print("[SAFE] Invalid rear ultrasonic data; STOP.")
+            if not isinstance(telemetry, dict):
+                stop_because("telemetry lost")
                 break
 
-            if rear < REAR_STOP_CM:
-                print(
-                    "[SAFE] Rear ultrasonic obstacle detected. "
-                    "Stopping movement."
-                )
+            stamp = telemetry.get("_rx_monotonic_s")
+
+            if not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
+                stop_because("telemetry has no receive timestamp")
                 break
 
-        # Keep sending the same movement command
-        serial_conn.write(command)
-        issued_movement = True
+            age_s = time.monotonic() - stamp
 
-        # Roughly 10 Hz, similar to manual control behavior
-        time.sleep(0.1)
+            if age_s < 0 or age_s > MAX_TELEMETRY_AGE_S:
+                stop_because("stale telemetry", age=age_s)
+                break
 
-    # ALWAYS stop at the end of the segment
-    serial_conn.write(
-        generate_command(
-            op="MOVE",
-            spd=0.0
+            ultrasonics = telemetry.get("ultrasonics", {})
+
+            left = ultrasonics.get("left_cm")
+            center = ultrasonics.get("center_cm")
+            right = ultrasonics.get("right_cm")
+            rear = ultrasonics.get("rear_cm")
+
+            # ------------------------------------------
+            # FORWARD SAFETY
+            # ------------------------------------------
+
+            if op == "MOVE" and spd > 0:
+
+                # Invalid (0 / out of range) readings are UNKNOWN:
+                # they never count as clear, and they never count
+                # as an obstacle either.
+                named = {
+                    k: v for k, v in (
+                        ("left_cm", left),
+                        ("center_cm", center),
+                        ("right_cm", right),
+                    )
+                    if valid_cm(v)
+                }
+
+                if not named:
+                    if no_front_echo_since is None:
+                        no_front_echo_since = time.time()
+                    elif (
+                        time.time() - no_front_echo_since
+                        > NO_FRONT_ECHO_MAX_S
+                    ):
+                        stop_because(
+                            "no valid front ultrasonic for "
+                            f"{NO_FRONT_ECHO_MAX_S:.0f} s (UNKNOWN); "
+                            "LiDAR is the only front check",
+                            sensor="left_cm/center_cm/right_cm",
+                            age=age_s,
+                        )
+                        break
+                else:
+                    no_front_echo_since = None
+
+                if "center_cm" not in named:
+                    sides = {
+                        k: v for k, v in named.items()
+                        if k != "center_cm"
+                    }
+                    if sides and min(sides.values()) < SIDE_ONLY_STOP_CM:
+                        worst = min(sides, key=sides.get)
+                        stop_because(
+                            "center ultrasonic invalid and side "
+                            f"clearance under {SIDE_ONLY_STOP_CM:.0f} cm",
+                            sensor=worst,
+                            reading=sides[worst],
+                            threshold=SIDE_ONLY_STOP_CM,
+                            age=age_s,
+                        )
+                        break
+
+                front_readings = list(named.values()) or [float("inf")]
+
+                if min(front_readings) < FRONT_STOP_CM:
+                    worst = min(named, key=named.get)
+                    stop_because(
+                        "front ultrasonic obstacle",
+                        sensor=worst,
+                        reading=named[worst],
+                        threshold=FRONT_STOP_CM,
+                        age=age_s,
+                    )
+                    break
+
+            # ------------------------------------------
+            # REVERSE SAFETY
+            # ------------------------------------------
+
+            if op == "MOVE" and spd < 0:
+
+                if not valid_cm(rear):
+                    stop_because(
+                        "rear ultrasonic invalid (UNKNOWN)",
+                        sensor="rear_cm", reading=rear, age=age_s,
+                    )
+                    break
+
+                if rear < REAR_STOP_CM:
+                    stop_because(
+                        "rear ultrasonic obstacle",
+                        sensor="rear_cm", reading=rear,
+                        threshold=REAR_STOP_CM, age=age_s,
+                    )
+                    break
+
+            # Keep sending the same movement command
+            serial_conn.write(command)
+            issued_movement = True
+
+            # Roughly 10 Hz, similar to manual control behavior
+            time.sleep(0.1)
+
+    finally:
+        # ALWAYS stop at the end of the segment
+        serial_conn.write(
+            generate_command(
+                op="MOVE",
+                spd=0.0
+            )
         )
-    )
 
     actual_s = round(
         min(max(time.time() - start_time, 0.0), duration_s), 3
@@ -998,11 +1233,16 @@ def execute_supervised_movement(serial_conn, command, args, get_current_telemetr
         status = "partial"
 
     print(f"[AI] Movement result: {status}, {actual_s:.2f}s")
-    return {
+    result = {
         "status": status,
         "movement_duration_s": actual_s,
         "requested_duration_s": duration_s
     }
+    if stop_info:
+        # Tells Luna exactly WHY a MOVE was blocked or cut short, so it
+        # can choose a different action instead of retrying the same one.
+        result["stopped_by"] = dict(stop_info)
+    return result
 
 
 def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder: str, tripping: bool, ugv_cam ) -> None:
@@ -1013,6 +1253,11 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
     spartan = Autopilot()
 
     def get_current_telemetry():
+        # AEGIS_TELEMETRY_IN_MEMORY_V1: newest frame from memory; the
+        # file is only a fallback (tests, or before the first frame).
+        mem = latest_telemetry_in_memory()
+        if mem is not None:
+            return mem
         return file_utils.get_latest_telemetry(
             filepath=dump_folder,
             filename=trip_json
@@ -1020,10 +1265,7 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
 
     while tripping and not autopilot_shutdown:
 
-        telemetry = file_utils.get_latest_telemetry(
-            filepath=dump_folder,
-            filename=trip_json
-        )
+        telemetry = get_current_telemetry()
 
         if isinstance(telemetry, dict):
             ultrasonics = telemetry.get(
@@ -1064,12 +1306,16 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
             serial_conn.write(generate_command(op="MOVE", spd=0.0))
             break
 
+        moved_this_cycle = False   # AEGIS_FASTER_PACE_V1
+
         for action in actions:
 
             name = action.function.name
             args = json.loads(
                 action.function.arguments or "{}"
             )
+            if name == "move_rover":
+                moved_this_cycle = True
 
             if name == "move_rover":
 
@@ -1103,10 +1349,62 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
                 try:
 
                     if op == "MOVE":
-                        
-                        duration_s = max(0.2, min(8.0, float(args.get("move_duration_s", 1.5))))
+                        # AEGIS_MOTION_CALIBRATION_V1
+                        # Luna chooses direction and distance; the rover
+                        # always drives at the calibrated cruise speed, so
+                        # Luna can't pick a speed in the motor dead band.
+                        try:
+                            requested_spd = float(spd)
+                        except (TypeError, ValueError):
+                            requested_spd = 1.0
+                        direction = -1.0 if requested_spd < 0 else 1.0
+                        spd = direction * _motion.CRUISE_SPD
 
-                        args["move_duration_s"] = duration_s
+                        distance_m = args.get("distance_m")
+
+                        # AEGIS_MEASURED_MOVE_CAP_V1: a forward MOVE never goes
+                        # past the free travel re-measured from the last scan
+                        # (replay: Luna asked 1.05 m with 0.0 m measured).
+                        measured = None
+                        try:
+                            ss = spartan._since_last_scan() or {}
+                            if "source" in ss:
+                                measured = ss.get("estimated_travel_left_m", "unknown")
+                        except Exception:
+                            measured = None
+                        if direction > 0 and measured is not None:
+                            if measured == "unknown" or measured is None:
+                                cap = 0.5      # nothing measured that way: short probe only
+                            else:
+                                cap = measured + 0.10
+                            if cap < 0.25:
+                                print(f"[AI] MOVE refused: measured free travel ahead {measured} m.")
+                                spartan.add_tool_result(action.id, {
+                                    "command": args,
+                                    "status": "blocked",
+                                    "reason": (f"No measured free travel straight ahead "
+                                               f"({measured} m). Turn toward best_direction "
+                                               "with then_move=true instead."),
+                                })
+                                continue
+                            req = float(distance_m) if distance_m is not None else None
+                            if req is None or req > cap:
+                                print(f"[AI] MOVE capped to measured free travel: {cap:.2f} m "
+                                      f"(asked {req}).")
+                                distance_m = round(cap, 2)
+                                args["distance_m"] = distance_m
+
+                        if distance_m is not None:
+                            duration_s = _motion.duration_for_distance(distance_m)
+                        else:
+                            duration_s = float(args.get("move_duration_s", 1.5))
+                        duration_s = max(0.2, min(20.0, duration_s))
+
+                        args["spd"] = spd
+                        args["move_duration_s"] = round(duration_s, 2)
+                        args["planned_distance_m"] = round(
+                            duration_s * _motion.CRUISE_M_PER_S, 2
+                        )
 
                         command = generate_command(
                             op="MOVE",
@@ -1115,6 +1413,8 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
 
                         print(
                             f"[AI] MOVE | "
+                            f"{'FWD' if direction > 0 else 'REV'} "
+                            f"{args['planned_distance_m']:.2f} m | "
                             f"speed={spd:.2f} | "
                             f"time={duration_s:.2f}s"
                         )
@@ -1124,7 +1424,11 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
                         turn_degrees = args.get("turn_degrees", 15)
 
                         # Only allow calibrated 15-degree increments.
-                        allowed_turns = [15, 30, 45, 60, 75, 90]
+                        # AEGIS_BIG_TURNS_V1: IMU closed-loop turns; since_last_scan
+                        # uses the measured heading, so small errors self-correct.
+                        # AEGIS_TURN_THEN_MOVE_V1: any 15-degree step up to 150
+                        # (progress is a wrapped angle, so stay clear of 180).
+                        allowed_turns = list(range(15, 151, 15))
 
                         if turn_degrees not in allowed_turns:
                             turn_degrees = min(
@@ -1202,10 +1506,51 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
                             movement_result
                         )
 
-                        spartan.add_tool_result(
-                            action.id,
-                            tool_result
+                        # AEGIS_TURN_THEN_MOVE_V1: one decision = turn to the
+                        # free direction AND drive it, no extra Luna call.
+                        turned_ok = (
+                            op == "TURN"
+                            and movement_result.get("status") == "completed"
                         )
+                        if args.get("then_move") and turned_ok and not emergency_stop:
+                            spartan.add_tool_result(action.id, tool_result, send_to_memory=False)
+                            ss = spartan._since_last_scan() or {}
+                            free_m = ss.get("estimated_travel_left_m")
+                            if isinstance(free_m, (int, float)) and free_m >= 0.25:
+                                dist = min(free_m, _motion.MAX_MOVE_DISTANCE_M)
+                                move_s = max(0.2, min(20.0, _motion.duration_for_distance(dist)))
+                                move_args = {
+                                    "op": "MOVE",
+                                    "spd": _motion.CRUISE_SPD,
+                                    "distance_m": round(dist, 2),
+                                    "move_duration_s": round(move_s, 2),
+                                    "planned_distance_m": round(move_s * _motion.CRUISE_M_PER_S, 2),
+                                }
+                                print(f"[AI] THEN MOVE | FWD {move_args['planned_distance_m']:.2f} m "
+                                      f"(re-measured free travel {free_m:.2f} m)")
+                                move_result = execute_supervised_movement(
+                                    serial_conn=serial_conn,
+                                    command=generate_command(op="MOVE", spd=_motion.CRUISE_SPD),
+                                    args=move_args,
+                                    get_current_telemetry=get_current_telemetry,
+                                    duration_s=move_s,
+                                )
+                                combined = {"command": move_args}
+                                combined.update(move_result)
+                                combined["after_turn"] = tool_result
+                                spartan.add_tool_result(action.id, combined)
+                            else:
+                                tool_result["then_move_skipped"] = (
+                                    f"free travel at the new heading is {free_m} m (< 0.25 m)"
+                                )
+                                spartan.add_tool_result(action.id, tool_result, record=False)
+                        else:
+                            if args.get("then_move") and op == "TURN":
+                                tool_result["then_move_skipped"] = "the turn did not complete"
+                            spartan.add_tool_result(
+                                action.id,
+                                tool_result
+                            )
 
                         # ------------------------------------------
                         # FRESH CAMERA IMAGE AFTER MOVEMENT
@@ -1216,7 +1561,7 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
                             print("[AI] Capturing fresh camera image after movement.")
 
                             # Give motor current / electrical noise a moment to settle
-                            time.sleep(0.75)
+                            time.sleep(0.2)   # AEGIS_FASTER_PACE_V1: was 0.75
 
                             camera_filename = ugv_cam.capture_image(
                                 filepath=dump_folder
@@ -1286,7 +1631,10 @@ def give_controls_to_autopilot(serial_conn: Serial, trip_json: str, dump_folder:
                     }
                 )
 
-        time.sleep(3)
+        # AEGIS_FASTER_PACE_V1: go straight to the next decision after a
+        # MOVE/TURN (was a fixed 3 s); keep 3 s after no_op / no action so
+        # a waiting rover does not spam the API.
+        time.sleep(0.3 if moved_this_cycle else 3)
 
 def run_comms() -> None:
     """
@@ -1299,7 +1647,9 @@ def run_comms() -> None:
     tripping = True
 
     # Create camera inside UART subprocess
+    global manual_photo_camera
     ugv_cam = camera.Camera()
+    manual_photo_camera = ugv_cam if ugv_cam.connected else None
 
     if ugv_cam.connected:
         print("[INI] UART.py: Camera connected.")

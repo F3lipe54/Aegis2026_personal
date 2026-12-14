@@ -8,7 +8,7 @@ import json
 import sys
 import numpy as np
 
-from rover.aegis_lidar_scene import HEIGHT_BANDS
+from rover.aegis_lidar_scene import HEIGHT_BANDS, raw_to_scene_xy
 
 # Experimental dimensions, NOT a calibrated rover footprint.
 HALF_WIDTH_M = 0.46
@@ -45,6 +45,13 @@ def query_forward_corridor(npz_path):
 
     valid = np.isfinite(points[:, :3]).all(axis=1)
     points = points[valid]
+
+    # AEGIS_FRAME_UNIFY_V1: the NPZ stores the RAW sensor frame
+    # (+Y front, +X right). This report is +X forward, +Y left.
+    points = np.array(points[:, :3], dtype=np.float32)
+    points[:, 0], points[:, 1] = raw_to_scene_xy(
+        points[:, 0].copy(), points[:, 1].copy()
+    )
 
     x = points[:, 0]
     y = points[:, 1]

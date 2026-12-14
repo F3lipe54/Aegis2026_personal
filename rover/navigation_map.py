@@ -3,6 +3,9 @@ import math
 import os
 import time
 
+from utils import rover_geometry as _RG
+from utils import rover_motion as _RM
+
 import matplotlib
 matplotlib.use("Agg")
 
@@ -41,7 +44,8 @@ class NavigationMap:
     #
     # IMPORTANT:
     # This is intentionally temporary.
-    MOVE_MPS_AT_050 = 0.396
+    # AEGIS_MOTION_CALIBRATION_V1: from utils/rover_motion.py
+    MOVE_MPS_AT_050 = _RM.m_per_s(0.5)
 
     # ----------------------------------------------------------
     # OCCUPANCY MAP
@@ -52,10 +56,13 @@ class NavigationMap:
 
     # Same approximate rover self-mask currently used
     # by the LiDAR summary.
-    FRONT_LIMIT = 0.1524
-    REAR_LIMIT = 0.6096
-    LEFT_LIMIT = 0.4572
-    RIGHT_LIMIT = 0.4572
+    # AEGIS_ROVER_GEOMETRY_V1: shared with lidar_corridor.py.
+    # Previously 0.1524 / 0.6096 / 0.4572 / 0.4572 here, which disagreed
+    # with the corridor's envelope.
+    FRONT_LIMIT = _RG.LIDAR_TO_FRONT_M + _RG.BODY_MASK_MARGIN_M
+    REAR_LIMIT = _RG.LIDAR_TO_REAR_M + _RG.BODY_MASK_MARGIN_M
+    LEFT_LIMIT = _RG.ROVER_WIDTH_M / 2 + _RG.BODY_MASK_MARGIN_M
+    RIGHT_LIMIT = _RG.ROVER_WIDTH_M / 2 + _RG.BODY_MASK_MARGIN_M
 
     # Ignore floor returns.
     FLOOR_CUTOFF_Z = -0.27
@@ -156,10 +163,7 @@ class NavigationMap:
         direction = 1.0 if spd >= 0 else -1.0
 
 
-        speed_mps = (
-            self.MOVE_MPS_AT_050
-            * (abs(spd) / 0.50)
-        )
+        speed_mps = _RM.m_per_s(spd)
 
         distance_m = (
             speed_mps
@@ -698,11 +702,12 @@ class NavigationMap:
                         3
                     ),
 
+                "tape_measured": _RM.CALIBRATED,
+
                 "note":
                     (
-                        "Temporary dead-reckoning "
-                        "calibration. Replace after "
-                        "physical rover testing."
+                        "Dead-reckoning speed at spd 0.5. "
+                        "Pose drifts over time; it is an estimate."
                     )
             }
         }
@@ -779,8 +784,6 @@ class NavigationMap:
                 alpha=0.35,
                 label="Mapped LiDAR geometry"
             )
-
-            ax.invert_xaxis()
 
         # ==========================================================
         # ROVER PATH
@@ -891,8 +894,25 @@ class NavigationMap:
             adjustable="box"
         )
 
+        # AEGIS_MAP_VIEW_V1: show at least a 3 m x 3 m area around
+        # everything drawn, so a straight path is not squeezed into a
+        # thin strip with overlapping tick labels.
+        xs = [0.0, self.y_m] + [p["y_m"] for p in self.path]
+        ys = [0.0, self.x_m] + [p["x_m"] for p in self.path]
+        if self.occupied_cells:
+            xs += [gy * self.GRID_RESOLUTION_M for _, gy in self.occupied_cells]
+            ys += [gx * self.GRID_RESOLUTION_M for gx, _ in self.occupied_cells]
+        span = max(3.0, max(xs) - min(xs), max(ys) - min(ys)) + 1.0
+        cx = (max(xs) + min(xs)) / 2
+        cy = (max(ys) + min(ys)) / 2
+        # +Y is the rover's LEFT, so it is drawn on the LEFT: the axis is
+        # inverted ALWAYS. Before, it was inverted only when LiDAR cells
+        # existed; with map ingest paused the map came out mirrored.
+        ax.set_xlim(cx + span / 2, cx - span / 2)
+        ax.set_ylim(cy - span / 2, cy + span / 2)
+
         ax.grid(True)
-        ax.legend()
+        ax.legend(loc="lower right", fontsize=8)
 
         plt.tight_layout()
 

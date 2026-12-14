@@ -42,6 +42,19 @@ ANGLE_WIDTH_DEG = 1  # full 360 deg at 1-degree horizontal resolution
 GRID_RESOLUTION_M = 0.10
 
 
+# AEGIS_FRAME_UNIFY_V1
+# The saved cloud (and full_point_geometry.npz) use the raw sensor frame from
+# utils/math_utils.sph_to_cart: +Y FRONT, +X RIGHT, +Z UP. Everything else in
+# AEGIS (corridor, evidence renders, directional coverage, NavigationMap) uses
+# that frame. This module's angles, grid and perception image are defined as
+# +X FRONT, +Y LEFT, so the raw points are rotated here before use. Without
+# this, the perception layers were rotated 90 degrees: what they called
+# "front" was really the rover's right side.
+def raw_to_scene_xy(x, y):
+    """Raw sensor (+Y front, +X right) -> scene (+X front, +Y left)."""
+    return y, -x
+
+
 def estimate_floor_z(x, y, z):
     """Empirical Z-mode of likely floor hits; verify against rover hardware."""
     radius = np.hypot(x, y)
@@ -207,6 +220,7 @@ def query_sector(points, floor_z, angle_deg, half_width_deg, layer_name):
     if layer_name not in {l[0] for l in HEIGHT_BANDS}:
         raise ValueError("Unknown height layer")
     x,y,z=points[:,0],points[:,1],points[:,2]
+    x,y=raw_to_scene_xy(x,y)  # angle_deg: 0 = front, +90 = left
     h=z-floor_z
     r=np.hypot(x,y)
     ang=np.degrees(np.arctan2(y,x))
@@ -249,6 +263,7 @@ def create_perception_outputs(points, output_dir, *, source_name="AEGIS scan",
     if cloud.shape[0] == 0:
         raise ValueError("No valid LiDAR points")
     x, y, z = cloud[:, 0], cloud[:, 1], cloud[:, 2]
+    x, y = raw_to_scene_xy(x, y)
     calculated_floor_z = floor_z if floor_z is not None else estimate_floor_z(x, y, z)
     height = z - calculated_floor_z
     radius = np.hypot(x, y)
@@ -258,7 +273,11 @@ def create_perception_outputs(points, output_dir, *, source_name="AEGIS scan",
     saved = {}
     if save_full_geometry:
         geom = output / "full_point_geometry.npz"
+        # Points are stored in the RAW sensor frame (+Y front, +X right),
+        # which is what lidar_corridor.py expects. Angle/grid arrays below
+        # are in the scene frame (+X front, +Y left).
         np.savez_compressed(geom, points_xyz_intensity=cloud,
+                            points_frame=np.array("raw: +Y front, +X right, +Z up"),
                             floor_z_sensor_frame=np.float32(calculated_floor_z),
                             angle_count=counts,
                             angle_nearfield_uncertain_count=uncertain_near,

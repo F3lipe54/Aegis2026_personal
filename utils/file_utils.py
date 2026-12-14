@@ -175,6 +175,20 @@ def update_telemetry_JSON(filepath = 'badwords', filename = 'badwords', **kwargs
     return filename
 
 
+def append_telemetry_batch(filename: str, frames: list) -> None:
+    '''
+    AEGIS_TELEMETRY_IN_MEMORY_V1: append many telemetry frames with ONE
+    read and ONE write of the trip JSON (instead of one per frame).
+    '''
+    with FileLock(f"{filename}.lock"):
+        with open(filename, 'r') as tel_f:
+            telemetry = json.load(tel_f)
+        telemetry["telemetry"].extend(frames)
+        telemetry["duration_s"] += len(frames)
+        with open(filename, 'w') as f:
+            json.dump(telemetry, f, indent=4)
+
+
 def get_latest_telemetry(filepath: str, filename: str) -> dict:
     '''
     Opens the trip telemetry JSON and captures the last index of the telemetry 

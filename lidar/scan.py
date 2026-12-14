@@ -43,7 +43,7 @@ class Scanner():
         """
         self.lidar: lidar.Lidar = lidar.Lidar()
         self.motor: motor.Motor = motor.Motor(res_name="sixteenth", start_angle=90, speed=1)
-        self.rings_per_cloud: int = 400
+        self.rings_per_cloud: int = 200
         self.steps_per_ring: int = int(100 * self.motor.ms_res_denom / self.rings_per_cloud)
         self.resolution: float = 180 / self.rings_per_cloud
         self.is_scanning = False

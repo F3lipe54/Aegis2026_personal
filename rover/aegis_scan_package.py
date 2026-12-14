@@ -148,7 +148,18 @@ def render_roofcut(cloud, destination):
     return int(len(xyz))
 
 
-def build_scan_package(cloud_filename):
+def build_scan_package(cloud_filename, perception_files=None,
+                       render_images=True):
+    """
+    render_images=False (AEGIS_LEAN_RENDER_V1): keep the regions JSON and
+    this scan's full_point_geometry.npz, skip the 3D views, roof-cut and
+    map images (lean Luna does not read them).
+
+    perception_files: scanner.last_visualizations from the scan that
+    produced cloud_filename. When given, the perception image and the
+    full_point_geometry.npz are taken from it, so they always belong to
+    this exact scan instead of "the newest file in the trip folder".
+    """
     cloud = Path(cloud_filename).resolve()
 
     if not cloud.is_file():
@@ -165,7 +176,8 @@ def build_scan_package(cloud_filename):
 
     evidence = prepare_lidar_evidence(
         str(cloud),
-        str(output)
+        str(output),
+        render_images=render_images
     )
 
     final_names = {
@@ -177,6 +189,8 @@ def build_scan_package(cloud_filename):
     }
 
     for key, filename in final_names.items():
+        if key not in evidence["views"]:
+            continue    # AEGIS_LEAN_RENDER_V1: not rendered
         old = Path(evidence["views"][key])
         new = output / filename
 
@@ -188,49 +202,75 @@ def build_scan_package(cloud_filename):
 
         evidence["views"][key] = str(new)
 
-    # Rich roof-cut geometry.
-    roof_file = output / "view_05_roofcut.png"
+    roof_points = None
+    if render_images:
+        # Rich roof-cut geometry.
+        roof_file = output / "view_05_roofcut.png"
 
-    roof_points = render_roofcut(
-        str(cloud),
-        roof_file
-    )
-
-    evidence["views"]["roofcut_topdown"] = str(
-        roof_file
-    )
-
-    # Existing NavigationMap renderer.
-    # Manual scan: this is a single-scan map.
-    nav = NavigationMap()
-
-    nav.add_lidar_scan(
-        filename=str(cloud),
-        scan_frame="lidar_provisional"
-    )
-
-    white_file = (
-        output / "view_07_navigation_white.png"
-    )
-
-    nav.render_map_png(str(white_file))
-
-    evidence["views"]["map_white"] = str(
-        white_file
-    )
-
-    # Preserve the old perception layer.
-    candidates = list(
-        trip.glob(
-            "perception_*/perception_layers.png"
+        roof_points = render_roofcut(
+            str(cloud),
+            roof_file
         )
+
+        evidence["views"]["roofcut_topdown"] = str(
+            roof_file
+        )
+
+        # Existing NavigationMap renderer.
+        # Manual scan: this is a single-scan map.
+        nav = NavigationMap()
+
+        nav.add_lidar_scan(
+            filename=str(cloud),
+            scan_frame="lidar_provisional"
+        )
+
+        white_file = (
+            output / "view_07_navigation_white.png"
+        )
+
+        nav.render_map_png(str(white_file))
+
+        evidence["views"]["map_white"] = str(
+            white_file
+        )
+
+    # Preserve the perception layer OF THIS SCAN.
+    # AEGIS_SCAN_PAIRING_V1
+    perception_files = perception_files or {}
+    source = None
+    full_geometry = None
+
+    png = perception_files.get("scene_perception_png")
+    npz = perception_files.get("scene_full_geometry")
+    if png and Path(png).is_file():
+        source = Path(png)
+    if npz and Path(npz).is_file():
+        full_geometry = Path(npz)
+
+    if source is None:
+        # Fallback (manual replays): only accept perception folders written
+        # after this cloud was saved, never an older scan's folder.
+        cloud_mtime = cloud.stat().st_mtime
+        candidates = [
+            p for p in trip.glob("perception_*/perception_layers.png")
+            if p.stat().st_mtime >= cloud_mtime - 3
+        ]
+        if candidates:
+            source = min(candidates, key=lambda p: p.stat().st_mtime)
+            print("[LIDAR PACKAGE] Perception image paired by time:",
+                  source.parent.name)
+
+    if full_geometry is None and source is not None:
+        maybe = source.parent / "full_point_geometry.npz"
+        if maybe.is_file():
+            full_geometry = maybe
+
+    evidence["full_geometry_file"] = (
+        str(full_geometry) if full_geometry else None
     )
 
-    if candidates:
-        source = max(
-            candidates,
-            key=lambda p: p.stat().st_mtime
-        )
+    if source is not None:
 
         destination = (
             output / "perception_layers.png"
@@ -264,7 +304,7 @@ def build_scan_package(cloud_filename):
         "map_white",
     ]
 
-    for key in required:
+    for key in (required if render_images else ()):
         if not Path(evidence["views"][key]).is_file():
             raise RuntimeError(
                 "Missing output: " + key
@@ -309,6 +349,7 @@ def build_scan_package(cloud_filename):
         "region_count": evidence["region_count"],
         "views": evidence["views"],
         "geometry_json": str(final_json),
+        "full_geometry_file": evidence["full_geometry_file"],
         "legacy_files_archived": archived,
         "map_note": (
             "White manual-test map contains one "
