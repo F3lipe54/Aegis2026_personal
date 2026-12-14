@@ -15,6 +15,7 @@ enum class move_dir : uint8_t {stop, forward, reverse, left_spin, right_spin};
 void motors_setup();
 void motors_move(move_dir dir, int16_t rpm);
 void motors_stop();
+void motors_reset_pid();
 
 void motors_encoder_tick();
 void motors_power_tick();

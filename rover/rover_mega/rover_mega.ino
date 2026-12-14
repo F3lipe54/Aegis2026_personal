@@ -93,10 +93,12 @@ void loop()
     last_power_sample_us = now_us;
   }
 
-  if (now_us - last_power_sample_us >= power_sample_period_us) 
+  // Battery uses its own timestamp. Sharing last_power_sample_us with
+  // motors_power_tick() meant the battery was never sampled.
+  if ((uint32_t(now_us) - last_batt_sample_us) >= power_sample_period_us) 
   {
     sensors_batt_tick(now_us);
-    last_power_sample_us = now_us;
+    last_batt_sample_us = uint32_t(now_us);
   }
 
   // Movement command processing and execution
@@ -106,14 +108,16 @@ void loop()
     { 
       uart_do_command();
     } 
-    // This prevents motor jerk due to brief gap between commands
-    // 3 could maybe be 2.5 for lower command latency
-    else if (ugv_is_moving 
-          && (now_us - last_move_time_us > (3 * command_threshold_us))) 
+
+    // Command-loss watchdog. Runs every loop, independent of polling, so a
+    // slow loop can no longer skip it. If no movement byte arrived for
+    // 3 x command_threshold_us (150 ms) the motors are stopped.
+    if (ugv_is_moving 
+        && (micros() - last_move_time_us > (3 * command_threshold_us))) 
     {
       motors_stop();
       ugv_is_moving = false;
-      last_move_time_us = now_us;
+      last_move_time_us = micros();
     }
   }
 

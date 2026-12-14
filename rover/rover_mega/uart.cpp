@@ -24,12 +24,26 @@ Command structure:
 */
 void uart_do_command() 
 {
+  // This is the poll timestamp only. The command-loss watchdog uses
+  // last_move_time_us, which is refreshed only when a byte actually arrives.
   last_command_time_us = micros();
 
   if (Serial1.available() < 1) return;
   const int cmd_byte = Serial1.read();
-  const uint8_t cmd = uint8_t(cmd_byte != -1 ? cmd_byte : 0);
+  if (cmd_byte < 0) return;
+  const uint8_t cmd = uint8_t(cmd_byte);
   const uint8_t opcode = cmd >> 7;        // 1 for TURN, 0 for MOVE
+  const uint8_t spd_bits = cmd & 0x3F;
+
+  // Speed 0 in either opcode is an unconditional stop. It never goes through
+  // PID, so no residual PWM is left on the drivers.
+  if (spd_bits == 0)
+  {
+    motors_stop();
+    ugv_is_moving = false;
+    last_move_time_us = micros();
+    return;
+  }
 
   switch (opcode) 
   {
@@ -38,7 +52,7 @@ void uart_do_command()
       const move_dir dir = ((cmd >> 6) & 0x1)
                            ? move_dir::reverse 
                            : move_dir::forward;
-      const int16_t spd = int16_t(cmd & 0x3F) * (dir == move_dir::forward ? 1 : -1);
+      const int16_t spd = int16_t(spd_bits) * (dir == move_dir::forward ? 1 : -1);
       const int16_t rpm = map(spd, -0x3F, 0x3F, -max_rpm, max_rpm);
 
       // Verify that it is safe to move (Always safe to reverse)
@@ -69,7 +83,13 @@ void uart_do_command()
       const move_dir spin = ((cmd >> 6) & 0x1)
                             ? move_dir::right_spin 
                             : move_dir::left_spin;
-      const uint8_t rpm = map((cmd & 0x3F)*4, min_pw, max_pw, min_rpm, max_rpm);
+      // Same scaling as before, but computed in a signed type and clamped.
+      // Previously speeds below 13/63 mapped negative and wrapped in uint8_t
+      // to ~240, which drove the motors at FULL PWM on a slow turn request.
+      // Those low speeds now give rpm 0, which motors_move() treats as stop.
+      const int16_t rpm = constrain(
+          map(int16_t(spd_bits) * 4, min_pw, max_pw, min_rpm, max_rpm),
+          0, max_rpm);
 
       motors_move(spin, rpm);
       last_move_time_us = micros();

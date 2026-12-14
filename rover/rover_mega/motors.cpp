@@ -78,6 +78,15 @@ void motors_move(move_dir dir, int16_t rpm)
 {
   uint8_t* pattern = stop_pattern;
 
+  // A zero-speed or explicit stop request must never go through PID.
+  // PID with target 0 still returns rpm_inst + correction, which left
+  // nonzero PWM (e.g. [66,0,66,0]) after the Pi's stop byte.
+  if (dir == move_dir::stop || rpm == 0)
+  {
+    motors_stop();
+    return;
+  }
+
   // PID control if encoders are attached and moving forward/reverse
   // Flipped attached flag to disable PID hackily
   if (encoders_attached && (dir == move_dir::forward || dir == move_dir::reverse))
@@ -130,25 +139,51 @@ void motors_move(move_dir dir, int16_t rpm)
 }
 
 
-void motors_stop() { motors_move(move_dir::stop, 0); }
+/*
+Unconditional stop: writes 0 PWM to every driver pin directly and clears the
+PID controller state, so the next command starts from rest instead of from
+the previous integral/derivative terms.
+*/
+void motors_stop()
+{
+  for (int i = 0; i < 4; i++) analogWrite(driver_pins[i], 0);
+  motors_reset_pid();
+}
 
 
 /*
 Calculates target RPMs for left and right motors using PID control based on
 the given target RPM and the last measured instantaneous RPMs.
 */
+// PID state lives at file scope so motors_stop() can clear it.
+static float pid_integrals[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+static float pid_diffs[6]     = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+static int16_t pid_last_target = 0;
+
+void motors_reset_pid()
+{
+  for (int i = 0; i < 6; i++)
+  {
+    pid_integrals[i] = 0.0f;
+    pid_diffs[i]     = 0.0f;
+    rpm_pid[i]       = 0.0f;
+  }
+  avg_rpm_pid[0] = 0.0f; avg_rpm_pid[1] = 0.0f;
+  pid_last_target = 0;
+}
+
 move_dir motors_calculate_pid_rpms(int16_t target) {
   constexpr float kp = 0.48f;
   constexpr float ki = 1.92f; // Dropped from 1.92f to reduce reverse overshoot
   constexpr float kd = 0.036f;
   constexpr float dt = encoder_sample_period_us * 1e-6;
 
-  static float integrals[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  static float diffs[6]     = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float* integrals = pid_integrals;
+  float* diffs     = pid_diffs;
+  int16_t& last_target = pid_last_target;
 
   avg_rpm_pid[0] = 0; avg_rpm_pid[1] = 0;
 
-  static int16_t last_target = 0;
   if ((target > 0 && last_target < 0) ||
       (target < 0 && last_target > 0)) {
       for (int i = 0; i < 6; ++i) integrals[i] = 0.0f;

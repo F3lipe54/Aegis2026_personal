@@ -89,42 +89,58 @@ class Lidar:
         '''
 
         data_arr: list[bytes] = []
+        buf = bytearray()
+        rejected = 0
+        # Hard time limit so a stalled or unplugged LiDAR can never hang the
+        # scan (and with it Luna's decision cycle). 245 packets arrive in
+        # ~0.1 s at 921600 baud, so 1 s is ten rings' worth of slack.
+        deadline = time.monotonic() + max(1.0, packets * 0.004)
 
-        for packet in range(0, packets):
-            
-            data: bytes = self.serial.read(self.packet_size)
-            
-            if verbose:
-                print("\n#%3.3d (L=%2.2d): " %(packet, len(data)), end=' ')
-                for byte in data: print("%2x" % byte, end=' ')
-            
-            # If the packet is not 47 bytes long, reject it
-            if (len(data) != self.packet_size):
-                if verbose: 
-                    print("Incorrect Packet Size! N =", len(data), end='')
-                packets += 1
+        # The old loop used range(packets) and "packets += 1" to retry, which
+        # never extended the range, so every rejected packet was silently
+        # dropped. It also resynced with bytes(0x54), which is 84 zero bytes,
+        # not the single header byte. This version keeps a byte buffer and
+        # resynchronises on the real 0x54 header.
+        while len(data_arr) < packets and time.monotonic() < deadline:
+            chunk = self.serial.read(self.packet_size * 8)
+            if chunk:
+                buf.extend(chunk)
+            elif len(buf) < self.packet_size:
+                time.sleep(0.0005)	# Allow time to scan, this cannot be zero!
                 continue
-            
-            # If the packet does not begin with the start byte, reject it
-            if (data[0] != self.start_byte):
-                if verbose: 
-                    print("Misaligned Packet!", end='')
-                self.serial.read_until(bytes(self.start_byte))  # Realigns stream
-                packets += 1
-                continue
-            
-            # If the packet has an invalid CRC checksum, reject it
-            if (data[self.packet_size-1] != self.validate_crc(data)):
-                if verbose: 
-                    print("Incorrect Checksum!", end='')
-                self.serial.read_until(bytes(self.start_byte))  # Realigns stream
-                packets += 1
-                continue
-            
-            data_arr.append(data)
 
-            time.sleep(0.0005)	# Allow time to scan, this cannot be zero!
-            
+            while len(buf) >= self.packet_size and len(data_arr) < packets:
+                start = buf.find(bytes([self.start_byte]))
+                if start < 0:
+                    buf.clear()
+                    break
+                if start > 0:
+                    if verbose:
+                        print(f"\nMisaligned stream, skipped {start} bytes", end='')
+                    del buf[:start]
+                    if len(buf) < self.packet_size:
+                        break
+
+                data = bytes(buf[:self.packet_size])
+                if data[self.packet_size-1] != self.validate_crc(data):
+                    # Not a real header (0x54 can appear inside a payload) or
+                    # a corrupted packet: drop this byte and search again.
+                    if verbose:
+                        print("\nIncorrect Checksum!", end='')
+                    rejected += 1
+                    del buf[:1]
+                    continue
+
+                if verbose:
+                    print("\n#%3.3d: " % len(data_arr), end=' ')
+                    for byte in data: print("%2x" % byte, end=' ')
+                data_arr.append(data)
+                del buf[:self.packet_size]
+
+        if verbose and (rejected or len(data_arr) < packets):
+            print(f"\n[LIDAR] {len(data_arr)}/{packets} packets, "
+                  f"{rejected} rejected")
+
         return data_arr 
 
     def process_packet(self, packet: bytes, verbose: bool = False, motor_angle: float | None = None) -> list[list[float]]:
@@ -192,7 +208,15 @@ class Lidar:
                 stepper motor.
         '''
 
-        while True:
+        # Bounded retries: the old "while True" could spin forever if the
+        # LiDAR stopped streaming, which looked like Luna refusing to act.
+        # After two empty rings in a row the LiDAR is almost certainly not
+        # streaming, so stop retrying (1 s per ring instead of 5 s) and let
+        # scan.py finish the sweep and return the motor to rest.
+        empty_streak = getattr(self, "_empty_ring_streak", 0)
+        max_attempts = 1 if empty_streak >= 2 else 5
+        best_ring: list[list[float]] = []
+        for attempt in range(max_attempts):
             ring: list[list[float]] = []
             packets: list[bytes] = self.capture_packets(
                 self.max_packets, verbose)
@@ -201,8 +225,19 @@ class Lidar:
                     packet, verbose, motor_angle)
                 ring.extend(points)
 
+            if len(ring) > len(best_ring):
+                best_ring = ring
             if len(ring) >= self.max_packets * 12 * self.hit_rate_threshold:
                 break
+        else:
+            print(f"[WARN] lidar.py: ring below hit-rate threshold after "
+                  f"{max_attempts} attempts ({len(best_ring)} points, "
+                  f"motor_angle={motor_angle}). Using best attempt.")
+            # Returning an empty ring (instead of raising) lets scan.py keep
+            # stepping and return the motor to rest; a mostly empty cloud is
+            # visible in the point count printed at the end of the scan.
+        ring = best_ring
+        self._empty_ring_streak = 0 if ring else empty_streak + 1
 
         if verbose: print(f"Recieved {len(ring)} points...")
         

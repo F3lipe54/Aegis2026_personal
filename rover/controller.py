@@ -40,6 +40,15 @@ input_states: dict[str, int|float] = {
     'BTN_Z': 0.0, 'ABS_RX': 0.0, 'ABS_RY': 0.0, 'BTN_RZ': 0.0
 }
 
+def reset_input_states() -> None:
+    '''
+    Returns every button, trigger and stick to neutral. Called whenever the
+    controller disconnects so a trigger that was held at the moment of
+    disconnect cannot keep the rover driving.
+    '''
+    for key, value in input_states.items():
+        input_states[key] = 0.0 if isinstance(value, float) else 0
+
 def get_event_path(dev_name: str) -> str:
     devices = [InputDevice(path) for path in list_devices()]
     dev_event_path = None
@@ -62,7 +71,7 @@ def normalize_input(dev_name: str, input: str, value: int) -> float:
     if input in ['ABS_Y', 'ABS_RY']:
         return round(value * STICK_NORMALIZER_Y, 3)
     if input in ['BTN_Z', 'BTN_RZ']:
-        return round(value * TRIG_NORMALIZER*BITDO_MULT, 3)
+        return min(1.0, max(0.0, round(value * TRIG_NORMALIZER*BITDO_MULT, 3)))
     return value
 
 # Asynchronous approach
@@ -102,11 +111,17 @@ def listen(print_updates=0) -> None:
             first_error = False  # Reset error flag on successful connection
         
         except OSError:
+            reset_input_states()
             if first_error == False:
                 print(f"[ERR] controller.py: Controller not connected, searching every second...")
                 first_error = True
         
+        except Exception as exc:
+            reset_input_states()
+            print(f"[ERR] controller.py: Listener stopped: {exc!r}")
+
         finally:
+            reset_input_states()
             sleep(1)
 
 

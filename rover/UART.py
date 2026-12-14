@@ -368,60 +368,31 @@ def control_UGV(serial_conn : Serial, dump_folder: str, tripping: bool) -> None:
         
         if (current_time - time_since_last_command) > INPUT_BUFFER_SECONDS:
 
-            # Hold zero speed
-            if (not controller.input_states['BTN_RZ']
-            and not controller.input_states['BTN_Z']):
-                #print("[RUN] UART.py: Holding zero speed.")
-                serial_conn.write(
-                    generate_command(
-                        op = "MOVE",
-                        spd = 0.0
-                    )   # type: ignore
-                )
-            
-            # RIGHT TRIGGER: move forward
-            if (controller.input_states['BTN_RZ'] 
-            and not controller.input_states['BTN_Z']
-            and not controller.input_states['BTN_TL']
-            and not controller.input_states['BTN_TR']):
-                serial_conn.write(
-                    generate_command(
-                        op = "MOVE", 
-                        spd = controller.input_states['BTN_RZ']
-                    )   # type: ignore
-                )
-            # LEFT TRIGGER: move backward
-            if (controller.input_states['BTN_Z'] 
-            and not controller.input_states['BTN_RZ'] 
-            and not controller.input_states['BTN_TL']
-            and not controller.input_states['BTN_TR']):
-                serial_conn.write(
-                    generate_command(
-                        op = "MOVE", 
-                        spd = controller.input_states['BTN_Z'] * -1
-                    )   # type: ignore
-                )
-            # LEFT BUMPER + RIGHT TRIGGER: spin turn left
-            if (controller.input_states['BTN_TL']
-            and controller.input_states['BTN_RZ']
-            and not controller.input_states['BTN_START']):
-                serial_conn.write(
-                    generate_command(
-                        op = "TURN", turn_dir = "LEFT",
-                        spd = controller.input_states['BTN_RZ']
-                    )   # type: ignore
-                )
-            # RIGHT BUMPER + RIGHT TRIGGER: spin turn right
-            if (controller.input_states['BTN_TR']
-            and controller.input_states['BTN_RZ']
-            and not controller.input_states['BTN_START']):
-                serial_conn.write(
-                    generate_command(
-                        op = "TURN", turn_dir = "RIGHT",
-                        spd = controller.input_states['BTN_RZ']
-                    )   # type: ignore
-                )
-                
+            # Exactly one drive command per tick. Any combination that is not
+            # a clean single input (both triggers, bumper without trigger,
+            # controller disconnected) resolves to STOP instead of sending
+            # nothing or sending two conflicting bytes in the same tick.
+            rz = controller.input_states['BTN_RZ']
+            lz = controller.input_states['BTN_Z']
+            tl = controller.input_states['BTN_TL']
+            tr = controller.input_states['BTN_TR']
+            start = controller.input_states['BTN_START']
+
+            drive_cmd = generate_command(op="MOVE", spd=0.0)
+            if rz and not lz and not start and (tl and not tr):
+                # LEFT BUMPER + RIGHT TRIGGER: spin turn left
+                drive_cmd = generate_command(op="TURN", turn_dir="LEFT", spd=rz)
+            elif rz and not lz and not start and (tr and not tl):
+                # RIGHT BUMPER + RIGHT TRIGGER: spin turn right
+                drive_cmd = generate_command(op="TURN", turn_dir="RIGHT", spd=rz)
+            elif rz and not lz and not tl and not tr:
+                # RIGHT TRIGGER: move forward
+                drive_cmd = generate_command(op="MOVE", spd=rz)
+            elif lz and not rz and not tl and not tr:
+                # LEFT TRIGGER: move backward
+                drive_cmd = generate_command(op="MOVE", spd=-lz)
+            serial_conn.write(drive_cmd)   # type: ignore
+
             # if ugv_cam is not None:
             #     # START + A: start recording
             #     if (controller.input_states['BTN_START'] 
@@ -449,6 +420,9 @@ def control_UGV(serial_conn : Serial, dump_folder: str, tripping: bool) -> None:
             # START + Y: take LiDAR scan
             if (controller.input_states['BTN_START']
             and controller.input_states['BTN_Y']):
+                # The scan blocks this loop for a long time. Stop first; the
+                # Mega watchdog also stops after 150 ms without commands.
+                serial_conn.write(generate_command(op="MOVE", spd=0.0))  # type: ignore
                 _aegis_scan_file = scanner.scan(filepath=dump_folder)
 
                 if _aegis_scan_file:
@@ -517,28 +491,41 @@ def generate_command(op : str, **kwargs) -> bytes | None:
         OverflowError: If the command overflows the one byte container.
     """
 
-    # MSB is op, second MSB is dir, the rest encode speed
-    command: int = 256  # Will raise OverflowError if not overwritten
-    
+    # MSB is op, second MSB is dir, the rest encode speed.
+    # Inputs are validated first: a NaN, a missing speed or |spd| > 1 used to
+    # spill into the direction/opcode bits or raise OverflowError, which
+    # returned None and made serial_conn.write(None) crash the caller.
+    spd = kwargs.get("spd", 0.0)
+    try:
+        spd = float(spd)
+    except (TypeError, ValueError):
+        spd = 0.0
+    if not math.isfinite(spd):
+        spd = 0.0
+    spd = max(-1.0, min(1.0, spd))
+    speed_bits = int(abs(spd) * 63)             # [0, 63], same truncation as before
+
     if op == "MOVE":
         command = 0 << 7                        # 0000_0000
-        for key, val in kwargs.items():
-            if key == "spd":
-                command += (val < 0) << 6	    # Sets dir to bit seven
-                command += int(abs(val) * 63)   # Speed [0,63]
-
-    if op == "TURN":
+        command |= (spd < 0 and speed_bits > 0) << 6   # dir bit only if moving
+        command |= speed_bits
+    elif op == "TURN":
+        turn_dir = kwargs.get("turn_dir")
+        if turn_dir not in ("LEFT", "RIGHT"):
+            print(f"[ERR] UART.py: Invalid turn_dir {turn_dir!r}, sending STOP.")
+            return (0).to_bytes(1, "big")
         command = 1 << 7	                    # 1000_0000
-        for key, val in kwargs.items():
-            if key == "spd":
-                command += int(abs(val) * 63)   # Speed [0,63]
-            if key == "turn_dir":
-                command += (val == "RIGHT") << 6
-    
+        command |= (turn_dir == "RIGHT") << 6
+        command |= speed_bits
+    else:
+        print(f"[ERR] UART.py: Unknown op {op!r}, sending STOP.")
+        return (0).to_bytes(1, "big")
+
     try:
-        return command.to_bytes(1)
+        return command.to_bytes(1, "big")
     except OverflowError:
-        print("[ERR] UART.py: Invalid command generated!")
+        print("[ERR] UART.py: Invalid command generated, sending STOP.")
+        return (0).to_bytes(1, "big")
 
 
 #this is for constant movement if it doesnt work remove it and change other stuff
